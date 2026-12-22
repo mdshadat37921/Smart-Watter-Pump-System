@@ -1,1 +1,1041 @@
- 
+#include <LiquidCrystal.h>
+#include <EEPROM.h>
+#include <math.h>
+
+// SMART WATER TANK CONTROLLER V3.2
+// Arduino Nano V4 / ATmega328P
+// NOTE: relay module is active low, so LOW = ON
+
+// LCD: RS, E, D4, D5, D6, D7
+LiquidCrystal lcd(7, 6, 5, 4, 3, 2);
+
+// ---------------- Pins ----------------
+#define SENSOR_PIN A0
+
+#define BTN_UP     A1
+#define BTN_DOWN   A2
+#define BTN_ENTER  A3
+#define BTN_BACK   A4
+#define BTN_MODE   A5
+
+#define RELAY_PIN  8
+
+// active LOW relay..
+// LOW = Motor ON
+// HIGH = Motor OFF
+#define MOTOR_ON   LOW
+#define MOTOR_OFF  HIGH
+
+// ---------------- EEPROM ----------------
+#define EEPROM_MAGIC 0xABCD5679UL
+
+// ---------------- Motor modes ----------------
+enum MotorMode {
+  AUTO_MODE,
+  MANUAL_ON,
+  MANUAL_OFF
+};
+
+// ---------------- Settings structure ----------------
+struct Settings {
+  unsigned long magic;
+  float tankCapacity;
+  float stopLevel;
+  float startLevel;
+  int emptySensorValue;
+  int fullSensorValue;
+  byte motorMode;
+  byte calibrationDone;
+  byte emptyCaptured;
+  byte fullCaptured;
+};
+
+Settings cfg;
+
+// ---------------- Runtime variables ----------------
+float waterLiters = 0;
+float waterPercent = 0;
+
+int sensorReading = 0;
+
+bool pumpRunning = false;
+
+const byte SENSOR_AVG_COUNT = 10;
+
+int menuCursor = 0;
+
+// factory reset timer vars
+unsigned long resetHoldStart = 0;
+unsigned long lastResetDisplay = 0;
+
+void factoryReset();   // forward decleration
+
+// ---------------- Menu labels ----------------
+const char* mainMenuItems[] = {
+  "Stop Level",
+  "Start Level",
+  "Motor Mode",
+  "Exit"
+};
+
+const char* calibMenuItems[] = {
+  "Empty Sensor",
+  "Full Sensor",
+  "Tank Capacity",
+  "Save Calibration",
+  "Exit"
+};
+
+const char* pumpModeNames[] = {
+  "AUTO",
+  "MANUAL ON",
+  "MANUAL OFF"
+};
+
+// ---------------- LCD helpers ----------------
+void writeRow(byte row, const char* text) {
+  lcd.setCursor(0, row);
+
+  byte i = 0;
+  while (text[i] != '\0' && i < 20) {
+    lcd.print(text[i]);
+    i++;
+  }
+  while (i < 20) {
+    lcd.print(' ');
+    i++;
+  }
+}
+
+void writeNumber(byte row, float value) {
+  char buf[16];
+
+  dtostrf(value, 1, 0, buf);
+
+  writeRow(row, buf);
+}
+
+// ---------------- Factory reset monitor ----------------
+// Hold MODE + BACK togather for 10 sec.
+// Releasing either button cancels the count down.
+
+bool monitorFactoryReset() {
+
+  bool modePressed = (digitalRead(BTN_MODE) == LOW);
+  bool backPressed = (digitalRead(BTN_BACK) == LOW);
+
+  if (!(modePressed && backPressed)) {
+    resetHoldStart = 0;
+    lastResetDisplay = 0;
+    return false;
+  }
+
+  if (resetHoldStart == 0) {
+    resetHoldStart = millis();
+    lastResetDisplay = 0;
+  }
+
+  unsigned long heldTime = millis() - resetHoldStart;
+
+  // update countdown on screen
+  if (lastResetDisplay == 0 || millis() - lastResetDisplay >= 250) {
+
+    lastResetDisplay = millis();
+
+    int remaining = 10 - (heldTime / 1000);
+
+    if (remaining < 0) {
+      remaining = 0;
+    }
+
+    lcd.setCursor(0, 0);
+    lcd.print("FACTORY RESET      ");
+
+    lcd.setCursor(0, 1);
+    lcd.print("MODE + BACK HELD   ");
+
+    lcd.setCursor(0, 2);
+    lcd.print("Reset in: ");
+    lcd.print(remaining);
+    lcd.print(" sec    ");
+
+    lcd.setCursor(0, 3);
+    lcd.print("Release to Cancel  ");
+  }
+
+  // 10 seconds completed..
+  if (heldTime >= 10000) {
+
+    factoryReset();
+
+    // wait until both buttons released
+    while (digitalRead(BTN_MODE) == LOW ||
+           digitalRead(BTN_BACK) == LOW) {
+      delay(10);
+    }
+
+    resetHoldStart = 0;
+    lastResetDisplay = 0;
+
+    return true;
+  }
+
+  return true;
+}
+
+// ---------------- Button handling ----------------
+bool wasPressed(byte pin) {
+
+  if (monitorFactoryReset()) {
+    return false;
+  }
+
+  if (digitalRead(pin) != LOW) {
+    return false;
+  }
+
+  delay(30);
+
+  if (digitalRead(pin) != LOW) {
+    return false;
+  }
+
+  while (digitalRead(pin) == LOW) {
+    monitorFactoryReset();
+    delay(5);
+  }
+
+  return true;
+}
+
+// ---------------- Mode button multi press ----------------
+int readModeButtonCount() {
+
+  if (!wasPressed(BTN_MODE)) {
+    return 0;
+  }
+
+  int presses = 1;
+
+  unsigned long lastTime = millis();
+
+  while (millis() - lastTime < 900) {
+
+    if (monitorFactoryReset()) {
+      return 0;
+    }
+
+    if (digitalRead(BTN_MODE) == LOW) {
+
+      delay(30);
+
+      if (digitalRead(BTN_MODE) == LOW) {
+
+        while (digitalRead(BTN_MODE) == LOW) {
+          monitorFactoryReset();
+          delay(5);
+        }
+
+        presses++;
+
+        lastTime = millis();
+      }
+    }
+  }
+
+  return presses;
+}
+
+// ---------------- Defualt settings ----------------
+void loadDefaults() {
+
+  cfg.magic = EEPROM_MAGIC;
+
+  cfg.tankCapacity = 2000;
+
+  cfg.stopLevel = 1500;
+
+  cfg.startLevel = 100;
+
+  cfg.emptySensorValue = 0;
+
+  cfg.fullSensorValue = 1023;
+
+  cfg.motorMode = AUTO_MODE;
+
+  cfg.calibrationDone = 0;
+
+  cfg.emptyCaptured = 0;
+
+  cfg.fullCaptured = 0;
+
+  EEPROM.put(0, cfg);
+}
+
+// ---------------- Save to EEPROM ----------------
+void storeSettings() {
+
+  cfg.magic = EEPROM_MAGIC;
+
+  EEPROM.put(0, cfg);
+}
+
+// ---------------- Load from EEPROM ----------------
+void loadSettings() {
+
+  EEPROM.get(0, cfg);
+
+  bool invalid = false;
+
+  // check the magic first so we know its our data
+  if (cfg.magic != EEPROM_MAGIC) {
+    invalid = true;
+  }
+
+  if (!isfinite(cfg.tankCapacity) ||
+      !isfinite(cfg.startLevel) ||
+      !isfinite(cfg.stopLevel)) {
+    invalid = true;
+  }
+
+  if (cfg.tankCapacity <= 0 ||
+      cfg.tankCapacity > 50000) {
+    invalid = true;
+  }
+
+  if (cfg.startLevel < 0 ||
+      cfg.stopLevel < 0 ||
+      cfg.startLevel >= cfg.stopLevel ||
+      cfg.stopLevel > cfg.tankCapacity) {
+    invalid = true;
+  }
+
+  if (cfg.motorMode > MANUAL_OFF) {
+    invalid = true;
+  }
+
+  if (cfg.calibrationDone > 1 ||
+      cfg.emptyCaptured > 1 ||
+      cfg.fullCaptured > 1) {
+    invalid = true;
+  }
+
+  if (cfg.emptySensorValue < 0 ||
+      cfg.emptySensorValue > 1023 ||
+      cfg.fullSensorValue < 0 ||
+      cfg.fullSensorValue > 1023) {
+    invalid = true;
+  }
+
+  if (cfg.calibrationDone &&
+      abs(cfg.fullSensorValue -
+          cfg.emptySensorValue) < 5) {
+    invalid = true;
+  }
+
+  if (invalid) {
+    loadDefaults();
+  }
+
+  // safety: never resume MANUAL ON after a restart
+  if (cfg.motorMode == MANUAL_ON) {
+
+    cfg.motorMode = MANUAL_OFF;
+
+    storeSettings();
+  }
+}
+
+// ---------------- Factory reset ----------------
+void factoryReset() {
+
+  loadDefaults();
+
+  // loadDefaults already sets these, but keep it explicit here
+  // so its easy to read later
+  cfg.calibrationDone = 0;
+
+  cfg.emptyCaptured = 0;
+
+  cfg.fullCaptured = 0;
+
+  cfg.emptySensorValue = 0;
+
+  cfg.fullSensorValue = 1023;
+
+  cfg.tankCapacity = 2000;
+
+  cfg.startLevel = 100;
+
+  cfg.stopLevel = 1500;
+
+  cfg.motorMode = AUTO_MODE;
+
+  storeSettings();
+
+  // stop the motor
+  digitalWrite(RELAY_PIN, MOTOR_OFF);
+
+  pumpRunning = false;
+
+  waterPercent = 0;
+
+  waterLiters = 0;
+
+  lcd.clear();
+
+  writeRow(0, "FACTORY RESET");
+
+  writeRow(1, "Settings Restored");
+
+  writeRow(2, "Calibration Needed");
+
+  writeRow(3, "Motor: OFF");
+
+  delay(2500);
+
+  lcd.clear();
+}
+
+// ---------------- Small saved popup ----------------
+void showSavedMessage() {
+
+  lcd.clear();
+
+  writeRow(1, "Settings Saved!");
+
+  delay(1000);
+
+  lcd.clear();
+}
+
+// ---------------- Sensor ----------------
+int sampleSensor() {
+
+  long total = 0;
+
+  for (byte i = 0; i < SENSOR_AVG_COUNT; i++) {
+
+    total += analogRead(SENSOR_PIN);
+
+    delay(2);
+  }
+
+  return total / SENSOR_AVG_COUNT;
+}
+
+void updateWaterLevel() {
+
+  sensorReading = sampleSensor();
+
+  if (!cfg.calibrationDone) {
+
+    waterPercent = 0;
+
+    waterLiters = 0;
+
+    return;
+  }
+
+  float span =
+    (float)cfg.fullSensorValue -
+    (float)cfg.emptySensorValue;
+
+  if (fabs(span) < 5) {
+
+    waterPercent = 0;
+
+    waterLiters = 0;
+
+    return;
+  }
+
+  waterPercent =
+    ((float)(sensorReading -
+      cfg.emptySensorValue) / span) * 100.0;
+
+  waterPercent = constrain(waterPercent, 0, 100);
+
+  waterLiters =
+    (cfg.tankCapacity * waterPercent) / 100.0;
+}
+
+// ---------------- Pump / relay control ----------------
+void setPump(bool on) {
+
+  pumpRunning = on;
+
+  digitalWrite(RELAY_PIN, on ? MOTOR_ON : MOTOR_OFF);
+}
+
+void updatePump() {
+
+  if (cfg.motorMode == AUTO_MODE) {
+
+    // AUTO needs valid calibration first
+    if (!cfg.calibrationDone) {
+
+      setPump(false);
+
+      return;
+    }
+
+    // start at or below start level
+    if (waterLiters <= cfg.startLevel) {
+
+      setPump(true);
+    }
+
+    // stop at or above stop level
+    else if (waterLiters >= cfg.stopLevel) {
+
+      setPump(false);
+    }
+
+    // between start and stop: keep previous state
+  }
+
+  else if (cfg.motorMode == MANUAL_ON) {
+
+    setPump(true);
+  }
+
+  else {
+
+    setPump(false);
+  }
+}
+
+// ---------------- Home screen ----------------
+void drawHome() {
+
+  char line[21];
+
+  writeRow(0, "SMART WATER PUMP");
+
+  if (!cfg.calibrationDone) {
+
+    writeRow(1, "NOT CALIBRATED");
+  }
+
+  else {
+
+    char water[10];
+    char capacity[10];
+
+    dtostrf(waterLiters, 1, 0, water);
+
+    dtostrf(cfg.tankCapacity, 1, 0, capacity);
+
+    snprintf(line, sizeof(line), "Water:%s/%s L",
+             water, capacity);
+
+    writeRow(1, line);
+  }
+
+  char pct[10];
+
+  dtostrf(waterPercent, 1, 1, pct);
+
+  snprintf(line, sizeof(line), "Level: %s%%", pct);
+
+  writeRow(2, line);
+
+  const char* modeLabel;
+
+  if (cfg.motorMode == AUTO_MODE) {
+    modeLabel = "AUTO";
+  }
+
+  else if (cfg.motorMode == MANUAL_ON) {
+    modeLabel = "MANUAL ON";
+  }
+
+  else {
+    modeLabel = "MANUAL OFF";
+  }
+
+  snprintf(line, sizeof(line), "%s Motor:%s",
+           modeLabel, pumpRunning ? "ON" : "OFF");
+
+  writeRow(3, line);
+}
+
+// ---------------- Menu rendering ----------------
+void drawMenu(const char* title, const char* items[],
+              int count, int selected) {
+
+  writeRow(0, title);
+
+  int first = selected - 1;
+
+  if (first < 0) {
+    first = 0;
+  }
+
+  if (first > count - 3) {
+    first = count - 3;
+  }
+
+  for (int i = 0; i < 3; i++) {
+
+    int idx = first + i;
+
+    if (idx < count) {
+
+      char line[21];
+
+      snprintf(line, sizeof(line), "%c%s",
+               idx == selected ? '>' : ' ', items[idx]);
+
+      writeRow(i + 1, line);
+    }
+
+    else {
+      writeRow(i + 1, "");
+    }
+  }
+}
+
+// ---------------- Number editor ----------------
+float editValue(const char* title, float value, float step,
+                float minVal, float maxVal) {
+
+  lcd.clear();
+
+  float lastDrawn = -999999;   // magic number to force first draw
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return -1;
+    }
+
+    if (value != lastDrawn) {
+
+      writeRow(0, title);
+
+      writeRow(1, "Value:");
+
+      writeNumber(2, value);
+
+      writeRow(3, "UP/DOWN OK=Save");
+
+      lastDrawn = value;
+    }
+
+    if (wasPressed(BTN_UP)) {
+
+      value += step;
+
+      if (value > maxVal) {
+        value = maxVal;
+      }
+    }
+
+    if (wasPressed(BTN_DOWN)) {
+
+      value -= step;
+
+      if (value < minVal) {
+        value = minVal;
+      }
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+      return value;
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return -1;
+    }
+  }
+}
+
+// ---------------- Motor mode selector ----------------
+void choosePumpMode() {
+
+  int selected = cfg.motorMode;
+
+  lcd.clear();
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return;
+    }
+
+    drawMenu("Motor Mode", pumpModeNames, 3, selected);
+
+    if (wasPressed(BTN_UP)) {
+
+      selected--;
+
+      if (selected < 0) {
+        selected = 2;
+      }
+    }
+
+    if (wasPressed(BTN_DOWN)) {
+
+      selected++;
+
+      if (selected > 2) {
+        selected = 0;
+      }
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+
+      cfg.motorMode = selected;
+
+      storeSettings();
+
+      showSavedMessage();
+
+      return;
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return;
+    }
+  }
+}
+
+// ---------------- General settings menu ----------------
+void generalSettings() {
+
+  menuCursor = 0;
+
+  lcd.clear();
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return;
+    }
+
+    drawMenu("GENERAL SETTINGS", mainMenuItems, 4, menuCursor);
+
+    if (wasPressed(BTN_UP)) {
+
+      menuCursor--;
+
+      if (menuCursor < 0) {
+        menuCursor = 3;
+      }
+    }
+
+    if (wasPressed(BTN_DOWN)) {
+
+      menuCursor++;
+
+      if (menuCursor > 3) {
+        menuCursor = 0;
+      }
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+
+      if (menuCursor == 0) {
+
+        float v = editValue("Stop Level (L)", cfg.stopLevel, 50,
+                            cfg.startLevel + 50, cfg.tankCapacity);
+
+        if (v >= 0) {
+          cfg.stopLevel = v;
+          storeSettings();
+          showSavedMessage();
+        }
+      }
+
+      else if (menuCursor == 1) {
+
+        float v = editValue("Start Level (L)", cfg.startLevel, 50,
+                            0, cfg.stopLevel - 50);
+
+        if (v >= 0) {
+          cfg.startLevel = v;
+          storeSettings();
+          showSavedMessage();
+        }
+      }
+
+      else if (menuCursor == 2) {
+
+        choosePumpMode();
+      }
+
+      else {
+        return;
+      }
+
+      lcd.clear();
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return;
+    }
+  }
+}
+
+// ---------------- Empty sensor calibration ----------------
+void captureEmpty() {
+
+  lcd.clear();
+
+  writeRow(0, "EMPTY CALIBRATION");
+  writeRow(1, "Tank must be empty");
+  writeRow(2, "ENTER to Capture");
+  writeRow(3, "BACK to Cancel");
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return;
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+
+      cfg.emptySensorValue = sampleSensor();
+
+      cfg.emptyCaptured = 1;
+
+      cfg.calibrationDone = 0;   // need re-save after new capture
+
+      storeSettings();
+
+      lcd.clear();
+
+      writeRow(1, "Empty Value Saved");
+
+      writeNumber(2, cfg.emptySensorValue);
+
+      delay(1200);
+
+      return;
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return;
+    }
+  }
+}
+
+// ---------------- Full sensor calibration ----------------
+void captureFull() {
+
+  lcd.clear();
+
+  writeRow(0, "FULL CALIBRATION");
+  writeRow(1, "Tank must be full");
+  writeRow(2, "ENTER to Capture");
+  writeRow(3, "BACK to Cancel");
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return;
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+
+      cfg.fullSensorValue = sampleSensor();
+
+      cfg.fullCaptured = 1;
+
+      cfg.calibrationDone = 0;
+
+      storeSettings();
+
+      lcd.clear();
+
+      writeRow(1, "Full Value Saved");
+
+      writeNumber(2, cfg.fullSensorValue);
+
+      delay(1200);
+
+      return;
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return;
+    }
+  }
+}
+
+// ---------------- Calibration menu ----------------
+void calibrationMenu() {
+
+  menuCursor = 0;
+
+  lcd.clear();
+
+  while (true) {
+
+    if (monitorFactoryReset()) {
+      return;
+    }
+
+    drawMenu("SENSOR CALIBRATION", calibMenuItems, 5, menuCursor);
+
+    if (wasPressed(BTN_UP)) {
+
+      menuCursor--;
+
+      if (menuCursor < 0) {
+        menuCursor = 4;
+      }
+    }
+
+    if (wasPressed(BTN_DOWN)) {
+
+      menuCursor++;
+
+      if (menuCursor > 4) {
+        menuCursor = 0;
+      }
+    }
+
+    if (wasPressed(BTN_ENTER)) {
+
+      // empty sensor
+      if (menuCursor == 0) {
+        captureEmpty();
+      }
+
+      // full sensor
+      else if (menuCursor == 1) {
+        captureFull();
+      }
+
+      // tank capacity
+      else if (menuCursor == 2) {
+
+        float v = editValue("Tank Capacity (L)", cfg.tankCapacity, 100,
+                            cfg.stopLevel, 50000);
+
+        if (v >= 0) {
+          cfg.tankCapacity = v;
+          storeSettings();
+          showSavedMessage();
+        }
+      }
+
+      // save calibration
+      else if (menuCursor == 3) {
+
+        bool valid =
+          cfg.emptyCaptured &&
+          cfg.fullCaptured &&
+          abs(cfg.fullSensorValue - cfg.emptySensorValue) >= 5 &&
+          cfg.tankCapacity >= cfg.stopLevel &&
+          cfg.startLevel < cfg.stopLevel;
+
+        if (valid) {
+
+          cfg.calibrationDone = 1;
+
+          storeSettings();
+
+          lcd.clear();
+
+          writeRow(1, "Calibration Saved!");
+
+          writeRow(2, "EEPROM Updated");
+
+          delay(1500);
+        }
+
+        else {
+
+          lcd.clear();
+
+          writeRow(1, "Calibration Error!");
+
+          writeRow(2, "Check Empty/Full");
+
+          delay(1500);
+        }
+      }
+
+      // exit
+      else {
+        return;
+      }
+
+      lcd.clear();
+    }
+
+    if (wasPressed(BTN_BACK)) {
+      return;
+    }
+  }
+}
+
+// ---------------- Setup ----------------
+void setup() {
+
+  // buttons (all use internal pullups)
+  pinMode(BTN_UP, INPUT_PULLUP);
+  pinMode(BTN_DOWN, INPUT_PULLUP);
+  pinMode(BTN_ENTER, INPUT_PULLUP);
+  pinMode(BTN_BACK, INPUT_PULLUP);
+  pinMode(BTN_MODE, INPUT_PULLUP);
+
+  // relay starts OFF before we make it an output
+  digitalWrite(RELAY_PIN, MOTOR_OFF);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  pumpRunning = false;
+
+  lcd.begin(20, 4);
+
+  lcd.clear();
+
+  writeRow(1, "SMART WATER PUMP");
+  writeRow(2, "Starting System...");
+
+  delay(1500);
+
+  loadSettings();
+
+  updateWaterLevel();
+  updatePump();
+
+  lcd.clear();
+  drawHome();
+}
+
+// ---------------- Main loop ----------------
+void loop() {
+
+  // always check the factory reset combo first
+  if (monitorFactoryReset()) {
+    return;
+  }
+
+  updateWaterLevel();
+  updatePump();
+  drawHome();
+
+  int modePresses = readModeButtonCount();
+
+  // 1 press  = general settings
+  // 5+ press = calibration menu
+  if (modePresses == 1) {
+    generalSettings();
+  }
+
+  else if (modePresses >= 5) {
+    calibrationMenu();
+  }
+
+  // refresh once more so the home screen is up to date
+  updateWaterLevel();
+  updatePump();
+  drawHome();
+
+  delay(200);
+} 
