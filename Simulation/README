@@ -1,0 +1,31 @@
+## How to Run the Simulation
+
+Follow these steps to run the **Smart Water Pump System** simulation in Proteus:
+
+### Prerequisites
+* **Proteus Design Suite 8.13 or later** installed on your computer.
+* Files from this repository (`CODE`, `COMPILE CODE`, and `SIMULATION` folders)[cite: 1].
+
+### Step-by-Step Instructions
+
+1. **Download the Compiled `.hex` File**
+   * Open the `COMPILE CODE` folder in this repository.
+   * Locate **`smart_watter_pump.ino.hex`** and click **Download raw file** to save it to your computer.
+
+2. **Open the Simulation File**
+   * Launch **Proteus** (version 8.13 or later).
+   * Open the project simulation file (`.pdsprj`) located inside the `SIMULATION` folder.
+
+3. **Load the `.hex` File into the Arduino**
+   * Double-click the **Arduino** board in the schematic to open the **Edit Component** (Properties) window.
+   * Next to **Program File**, click the folder/browse icon and select the downloaded **`smart_watter_pump.ino.hex`** file.
+   * Ensure the **Clock Frequency** is set to `16MHz` (if applicable).
+   * Click **OK** to save the settings.
+
+4. **Run the Simulation**
+   * Click the **Play (▶)** button at the bottom-left corner of Proteus to start the simulation.
+   * Adjust the virtual sensor/input values to verify that the pump and indicators turn **ON** and **OFF** as expected.
+
+### Troubleshooting
+* **`.hex` file not loading:** Make sure the file is saved in a simple path without special characters (e.g., on your Desktop or `Downloads` folder).
+* **`Program File` option not visible:** Double-click directly on the body of the Arduino component rather than on a pin or text label.
