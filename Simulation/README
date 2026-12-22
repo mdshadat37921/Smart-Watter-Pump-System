@@ -14,7 +14,7 @@ Follow these steps to run the **Smart Water Pump System** simulation in Proteus:
 
 2. **Open the Simulation File**
    * Launch **Proteus** (version 8.13 or later).
-   * Open the project simulation file (`.pdsprj`) located inside the `SIMULATION` folder.
+   * Open the project simulation file (`Smart_watter-pump.pdsprj`) located inside the `SIMULATION` folder.
 
 3. **Load the `.hex` File into the Arduino**
    * Double-click the **Arduino** board in the schematic to open the **Edit Component** (Properties) window.
